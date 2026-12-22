@@ -1,0 +1,31 @@
+# Example service for a docker compose stack. Adjust the folder ID, host name, paths and user.
+services:
+  gdrive-sync:
+    build: https://github.com/ithackston/gdrive-sync.git   # or a local checkout: ./gdrive-sync
+    image: gdrive-sync:local
+    container_name: gdrive-sync
+    user: "1001:1001"                       # must be able to write the destination folder
+    environment:
+      - TZ=America/Los_Angeles
+      - DRIVE_FOLDER_ID=YOUR_FOLDER_ID      # from the folder's Drive URL: .../folders/<ID>
+      - DRIVE_FOLDER_LABEL=My Drive/Photos  # shown on the status page only
+      - DEST_LABEL=NAS Photos/Google Drive  # shown on the status page only
+      - SYNC_INTERVAL_HOURS=6
+    ports:
+      - 127.0.0.1:8092:8080                 # status page; or put it behind a reverse proxy
+    volumes:
+      - ./config:/config                    # holds service-account.json (mode 600), rclone.conf, state.json
+      - type: bind
+        source: /path/to/nas/Google Drive   # becomes a mirror of the Drive folder
+        target: /data
+        bind:
+          create_host_path: false           # refuse to start if the NAS isn't mounted
+    restart: unless-stopped
+    # Traefik example (restrict to your LAN: the page has no login):
+    # labels:
+    #   - traefik.enable=true
+    #   - traefik.http.routers.gdrive-sync.rule=Host(`gdrive-sync.example.com`)
+    #   - traefik.http.routers.gdrive-sync.entrypoints=websecure
+    #   - traefik.http.routers.gdrive-sync.tls.certresolver=le
+    #   - traefik.http.routers.gdrive-sync.middlewares=lan-only@docker
+    #   - traefik.http.services.gdrive-sync.loadbalancer.server.port=8080

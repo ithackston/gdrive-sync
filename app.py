@@ -1,0 +1,331 @@
+"""gdrive-sync: one-way copy of one Google Drive folder to the NAS, with a small status page.
+
+- rclone does the copying, signed in as a Google service account. The Drive folder is shared with the
+  service account as Viewer, so it can read that folder and nothing else.
+- The NAS folder mirrors the Drive folder. Files removed or replaced on Drive are moved to
+  "_Removed from Drive/<run time>/" inside it (excluded from the sync), never deleted.
+- The page shows the latest runs and has a "Sync now" button. /healthz is for Uptime Kuma.
+
+Standard library only. Config comes from environment variables (see compose.yaml).
+"""
+import html
+import json
+import os
+import subprocess
+import threading
+import time
+import urllib.parse
+from datetime import datetime, timedelta, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+CONFIG_DIR = os.environ.get("CONFIG_DIR", "/config")
+DATA_DIR = os.environ.get("DATA_DIR", "/data")
+RCLONE_CONF = os.path.join(CONFIG_DIR, "rclone.conf")
+STATE_FILE = os.path.join(CONFIG_DIR, "state.json")
+KEY_FILE = os.environ.get("SERVICE_ACCOUNT_FILE", os.path.join(CONFIG_DIR, "service-account.json"))
+REMOVED_NAME = "_Removed from Drive"
+REMOVED_DIR = os.path.join(DATA_DIR, REMOVED_NAME)
+
+FOLDER_ID = os.environ.get("DRIVE_FOLDER_ID", "").strip()
+FOLDER_LABEL = os.environ.get("DRIVE_FOLDER_LABEL", "My Drive/Photos")
+DEST_LABEL = os.environ.get("DEST_LABEL", "NAS Photos/Google Drive")
+INTERVAL_H = float(os.environ.get("SYNC_INTERVAL_HOURS", "6"))
+RCLONE_EXTRA = os.environ.get("RCLONE_EXTRA_ARGS", "").split()
+HISTORY_KEEP = 30
+LOG_KEEP = 150
+# Errors that mean Drive access itself is broken (key revoked/deleted, folder unshared), not a one-off.
+ACCESS_ERROR_HINTS = ("invalid_grant", "couldn't fetch token", "cannot fetch token", "invalid_client",
+                      "error 401", "error 403", "error 404", "file not found", "directory not found",
+                      "notfound", "insufficientfilepermissions", "service account")
+
+lock = threading.Lock()          # guards STATE
+run_lock = threading.Lock()      # only one rclone run at a time
+manual_event = threading.Event()
+
+
+# ---------- state ----------
+
+def now():
+    return datetime.now(timezone.utc)
+
+
+def iso(dt):
+    return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def load_state():
+    try:
+        with open(STATE_FILE) as f:
+            return json.load(f)
+    except (FileNotFoundError, ValueError):
+        return {"runs": [], "access_problem": False, "next_run": None}
+
+
+STATE = load_state()
+
+
+def save_state():
+    tmp = STATE_FILE + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(STATE, f, indent=1)
+    os.replace(tmp, STATE_FILE)
+
+
+def service_account_email():
+    try:
+        with open(KEY_FILE) as f:
+            return json.load(f).get("client_email", "")
+    except (OSError, ValueError):
+        return ""
+
+
+def write_rclone_conf():
+    fd = os.open(RCLONE_CONF + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write("[gdrive]\ntype = drive\nscope = drive.readonly\n"
+                f"service_account_file = {KEY_FILE}\nroot_folder_id = {FOLDER_ID}\n")
+    os.replace(RCLONE_CONF + ".tmp", RCLONE_CONF)
+
+
+# ---------- sync ----------
+
+def count_files(path):
+    return sum(len(files) for _r, _d, files in os.walk(path))
+
+
+def run_sync(trigger):
+    if not run_lock.acquire(blocking=False):
+        return
+    started = now()
+    backup = os.path.join(REMOVED_DIR, started.astimezone().strftime("%Y-%m-%d %H%M"))
+    run = {"started": iso(started), "trigger": trigger, "status": "running"}
+    with lock:
+        STATE["runs"].insert(0, run)
+        del STATE["runs"][HISTORY_KEEP:]
+        save_state()
+    log_lines, stats, errors, copied_msgs = [], {}, [], 0
+    try:
+        if not FOLDER_ID:
+            raise RuntimeError("DRIVE_FOLDER_ID is not set")
+        if not service_account_email():
+            raise RuntimeError(f"Service account key missing or unreadable: {KEY_FILE}")
+        write_rclone_conf()
+        cmd = ["rclone", "--config", RCLONE_CONF, "sync", "gdrive:", DATA_DIR,
+               "--backup-dir", backup, "--exclude", f"/{REMOVED_NAME}/**",
+               "--fast-list", "--drive-skip-shortcuts",
+               "--use-json-log", "-v", "--stats", "30s", "--stats-log-level", "INFO",
+               "--retries", "3", "--low-level-retries", "10", *RCLONE_EXTRA]
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        for line in proc.stdout:
+            line = line.rstrip("\n")
+            try:
+                entry = json.loads(line)
+            except ValueError:
+                entry = {"level": "info", "msg": line}
+            if "stats" in entry:
+                stats = entry["stats"]
+                continue
+            level = entry.get("level", "info")
+            obj = entry.get("object", "")
+            msg = (f"{obj}: " if obj else "") + entry.get("msg", "").strip()
+            log_lines.append(f"{entry.get('time', '')[:19]} {level.upper():7} {msg}")
+            del log_lines[:-LOG_KEEP]
+            if entry.get("msg", "").startswith("Copied"):
+                copied_msgs += 1
+            if level in ("error", "critical"):
+                errors.append(msg)
+        rc = proc.wait()
+        run.update({
+            "status": "ok" if rc == 0 else "failed",
+            "exit_code": rc,
+            "copied": stats.get("transfers", copied_msgs),
+            "bytes": stats.get("bytes", 0),
+            "checked": stats.get("checks", 0),
+            "errors": stats.get("errors", len(errors)),
+            "removed": count_files(backup) if os.path.isdir(backup) else 0,
+        })
+        if rc != 0:
+            run["error"] = (errors[-1] if errors else f"rclone exited with code {rc}")[:500]
+        text = " ".join(errors + log_lines[-20:]).lower()
+        with lock:
+            STATE["access_problem"] = bool(rc != 0 and any(h in text for h in ACCESS_ERROR_HINTS))
+    except Exception as e:  # noqa: BLE001 - show any failure on the page
+        run.update({"status": "failed", "error": str(e)[:500]})
+        log_lines.append(str(e))
+    finally:
+        run["finished"] = iso(now())
+        run["log"] = log_lines
+        with lock:
+            save_state()
+        run_lock.release()
+
+
+def scheduler():
+    time.sleep(60)  # let the container (and NAS mount) settle before the first run
+    while True:
+        nxt = now() + timedelta(hours=INTERVAL_H)
+        with lock:
+            STATE["next_run"] = iso(nxt)
+            save_state()
+        run_sync("scheduled")
+        time.sleep(max(0, (nxt - now()).total_seconds()))
+
+
+def manual_runner():
+    while True:
+        manual_event.wait()
+        manual_event.clear()
+        run_sync("manual")
+
+
+# ---------- web ----------
+
+def fmt_bytes(n):
+    n = float(n or 0)
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if n < 1024 or unit == "TB":
+            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1024
+
+
+def local(ts):
+    if not ts:
+        return "—"
+    dt = datetime.strptime(ts, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).astimezone()
+    return dt.strftime("%a %b %-d, %-I:%M %p")
+
+
+def overall():
+    with lock:
+        runs = list(STATE["runs"])
+        access_problem = STATE.get("access_problem")
+    if not service_account_email():
+        return "no_key"
+    if runs and runs[0]["status"] == "running":
+        return "running"
+    if access_problem:
+        return "no_access"
+    if not runs:
+        return "waiting"
+    return runs[0]["status"]
+
+
+def status_text(st):
+    sa = service_account_email()
+    return {
+        "ok": ("ok", "Last sync succeeded"),
+        "failed": ("bad", "Last sync failed: see the error below"),
+        "running": ("busy", "Syncing now…"),
+        "waiting": ("busy", "First sync starts about a minute after the container starts"),
+        "no_access": ("bad", f"Can't read the Drive folder. Check it is still shared (Viewer) with {sa} "
+                             "and that the service account key hasn't been deleted in Google Cloud."),
+        "no_key": ("bad", f"Service account key not found at {KEY_FILE}"),
+    }.get(st, ("bad", st))
+
+
+def page():
+    st = overall()
+    cls, text = status_text(st)
+    with lock:
+        runs = json.loads(json.dumps(STATE["runs"]))
+        nxt = STATE.get("next_run")
+    rows = []
+    for r in runs:
+        rows.append(
+            "<tr><td>{}</td><td class='{}'>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>".format(
+                html.escape(local(r.get("started"))),
+                {"ok": "ok", "running": "busy"}.get(r.get("status"), "bad"),
+                html.escape(r.get("status", "")),
+                html.escape(r.get("trigger", "")),
+                r.get("copied", "—"),
+                html.escape(fmt_bytes(r.get("bytes", 0))) if "bytes" in r else "—",
+                r.get("removed", "—"),
+                html.escape(r.get("error", "")),
+            ))
+    last_log = html.escape("\n".join(runs[0].get("log", []))) if runs else ""
+    refresh = "<meta http-equiv='refresh' content='15'>" if st in ("running", "waiting") else ""
+    sa = service_account_email() or "—"
+    return f"""<!DOCTYPE html><html><head><meta charset="utf-8"><title>Google Drive → NAS</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">{refresh}
+<style>
+body{{font:15px/1.45 -apple-system,system-ui,sans-serif;max-width:980px;margin:2em auto;padding:0 1em;color:#222}}
+h1{{font-size:1.4em;margin-bottom:.2em}} .sub{{color:#666;margin-top:0}}
+.banner{{padding:.8em 1em;border-radius:8px;font-weight:600;margin:1em 0}}
+.banner.ok{{background:#e5f6e8;color:#14642a}} .banner.bad{{background:#fde8e8;color:#8a1c1c}} .banner.busy{{background:#e8f0fd;color:#1c3f8a}}
+td.ok{{color:#14642a}} td.bad{{color:#8a1c1c}} td.busy{{color:#1c3f8a}}
+form{{display:inline}} button{{font:inherit;padding:.45em 1em;border-radius:6px;border:1px solid #888;background:#fff;cursor:pointer;color:#222}}
+table{{border-collapse:collapse;width:100%;margin-top:1em;font-size:.92em}} th,td{{text-align:left;padding:.35em .5em;border-bottom:1px solid #eee;vertical-align:top}}
+pre{{background:#f6f6f6;padding:1em;overflow:auto;max-height:420px;font-size:.82em}}
+@media (prefers-color-scheme:dark){{body{{background:#161616;color:#ddd}} pre{{background:#222}} button{{background:#222;color:#ddd}} th,td{{border-color:#333}} .sub{{color:#999}}}}
+</style></head><body>
+<h1>Google Drive → NAS</h1>
+<p class="sub">{html.escape(FOLDER_LABEL)} → {html.escape(DEST_LABEL)} · every {INTERVAL_H:g} h · read-only, as {html.escape(sa)}</p>
+<div class="banner {cls}">{html.escape(text)}</div>
+<p><form method="post" action="/sync"><button>Sync now</button></form></p>
+<p class="sub">Next scheduled run: {html.escape(local(nxt))}<br>
+Files removed or changed on Drive are kept on the NAS in “{REMOVED_NAME}/&lt;run time&gt;”.</p>
+<table><tr><th>Started</th><th>Result</th><th>Trigger</th><th>Copied</th><th>Size</th><th>Moved aside</th><th>Error</th></tr>
+{''.join(rows) or '<tr><td colspan=7>No runs yet</td></tr>'}</table>
+<h2 style="font-size:1.1em;margin-top:2em">Latest run log</h2><pre>{last_log or 'No runs yet'}</pre>
+</body></html>"""
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "gdrive-sync"
+
+    def log_message(self, fmt, *args):
+        pass
+
+    def send(self, code, body, ctype="text/html; charset=utf-8", headers=None):
+        data = body.encode()
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        for k, v in (headers or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self):
+        path = self.path.partition("?")[0]
+        if path == "/":
+            return self.send(200, page())
+        if path in ("/api/status", "/healthz"):
+            st = overall()
+            with lock:
+                last = dict(STATE["runs"][0]) if STATE["runs"] else None
+                nxt = STATE.get("next_run")
+            if last:
+                last.pop("log", None)
+            body = json.dumps({"status": st, "last_run": last, "next_run": nxt})
+            healthy = st in ("ok", "running", "waiting")
+            return self.send(200 if path == "/api/status" or healthy else 503, body, "application/json")
+        self.send(404, "Not found", "text/plain")
+
+    def do_POST(self):
+        if self.path != "/sync":
+            return self.send(404, "Not found", "text/plain")
+        origin = self.headers.get("Origin")
+        if origin and urllib.parse.urlparse(origin).netloc.lower() != (self.headers.get("Host") or "").lower():
+            return self.send(403, "Cross-site request refused", "text/plain")
+        manual_event.set()
+        time.sleep(0.5)
+        self.send(303, "", headers={"Location": "/"})
+
+
+def main():
+    os.makedirs(CONFIG_DIR, exist_ok=True)
+    for r in STATE["runs"]:
+        if r.get("status") == "running":
+            r.update({"status": "failed", "error": "Interrupted (container restarted)"})
+    save_state()
+    threading.Thread(target=scheduler, daemon=True).start()
+    threading.Thread(target=manual_runner, daemon=True).start()
+    print(f"gdrive-sync on :8080, every {INTERVAL_H:g} h, folder {FOLDER_ID}, as {service_account_email() or '(no key)'}",
+          flush=True)
+    ThreadingHTTPServer(("0.0.0.0", 8080), Handler).serve_forever()
+
+
+if __name__ == "__main__":
+    main()

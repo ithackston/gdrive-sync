@@ -1,0 +1,7 @@
+# Personal deployment files and credentials never go in the repo
+local/
+config/
+*.json
+.env
+*.env
+__pycache__/

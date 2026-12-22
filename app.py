@@ -29,7 +29,8 @@ REMOVED_DIR = os.path.join(DATA_DIR, REMOVED_NAME)
 FOLDER_ID = os.environ.get("DRIVE_FOLDER_ID", "").strip()
 FOLDER_LABEL = os.environ.get("DRIVE_FOLDER_LABEL", "My Drive/Photos")
 DEST_LABEL = os.environ.get("DEST_LABEL", "NAS Photos/Google Drive")
-INTERVAL_H = float(os.environ.get("SYNC_INTERVAL_HOURS", "6"))
+# Standard 5-field cron (minute hour day-of-month month day-of-week), in the container's TZ.
+SCHEDULE = " ".join(os.environ.get("SYNC_SCHEDULE", "0 3 * * *").split())
 RCLONE_EXTRA = os.environ.get("RCLONE_EXTRA_ARGS", "").split()
 HISTORY_KEEP = 30
 LOG_KEEP = 150
@@ -164,40 +165,118 @@ def parse_iso(ts):
     return datetime.strptime(ts, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
 
 
-def scheduler():
-    """Run every INTERVAL_H hours, measured from the previous scheduled start.
+# ---------- cron ----------
 
-    The next due time is saved in state.json, so restarting the container keeps the cadence instead of
-    syncing again on every restart. Runs never overlap: if a run is still going when the next one is due
-    (or a manual run is in progress), that scheduled run is skipped, and the following one is due a full
-    interval after the run that overran.
+MACROS = {"@hourly": "0 * * * *", "@daily": "0 0 * * *", "@midnight": "0 0 * * *",
+          "@weekly": "0 0 * * 0", "@monthly": "0 0 1 * *", "@yearly": "0 0 1 1 *", "@annually": "0 0 1 1 *"}
+MONTHS = {m: i + 1 for i, m in enumerate("jan feb mar apr may jun jul aug sep oct nov dec".split())}
+DAYS = {d: i for i, d in enumerate("sun mon tue wed thu fri sat".split())}
+
+
+class Cron:
+    """Minimal standard cron: *, a-b, lists, /step, month and day names, 7 = Sunday, @macros.
+    If both day-of-month and day-of-week are restricted, either may match (as in cron)."""
+
+    def __init__(self, expr):
+        expr = MACROS.get(expr.strip().lower(), expr)
+        f = expr.split()
+        if len(f) != 5:
+            raise ValueError("needs 5 fields: minute hour day-of-month month day-of-week")
+        self.minutes = self._field(f[0], 0, 59)
+        self.hours = self._field(f[1], 0, 23)
+        self.doms = self._field(f[2], 1, 31)
+        self.months = self._field(f[3], 1, 12, MONTHS)
+        self.dows = {d % 7 for d in self._field(f[4], 0, 7, DAYS)}
+        self.dom_any, self.dow_any = f[2] == "*", f[4] == "*"
+
+    @staticmethod
+    def _field(text, lo, hi, names=None):
+        def num(t):
+            t = t.lower()
+            v = names[t] if names and t in names else int(t)
+            if not lo <= v <= hi:
+                raise ValueError(f"{t} is outside {lo}-{hi}")
+            return v
+        out = set()
+        for part in text.split(","):
+            base, _, step = part.partition("/")
+            step = int(step) if step else 1
+            if step < 1:
+                raise ValueError("step must be 1 or more")
+            if base == "*":
+                a, b = lo, hi
+            elif "-" in base:
+                a, b = (num(x) for x in base.split("-", 1))
+            else:
+                a = num(base)
+                b = hi if step > 1 else a
+            if a > b:
+                raise ValueError(f"bad range {base}")
+            out.update(range(a, b + 1, step))
+        return out
+
+    def _day_ok(self, d):
+        dom_ok = d.day in self.doms
+        dow_ok = (d.isoweekday() % 7) in self.dows
+        if self.dom_any or self.dow_any:
+            return dom_ok and dow_ok
+        return dom_ok or dow_ok
+
+    def next_after(self, t):
+        """Next matching time strictly after aware datetime t, as an aware datetime in local time."""
+        d = t.astimezone().replace(tzinfo=None, second=0, microsecond=0) + timedelta(minutes=1)
+        limit = d + timedelta(days=366 * 5)
+        while d < limit:
+            if d.month not in self.months:
+                d = (d.replace(day=1, hour=0, minute=0) + timedelta(days=32)).replace(day=1)
+            elif not self._day_ok(d):
+                d = d.replace(hour=0, minute=0) + timedelta(days=1)
+            elif d.hour not in self.hours:
+                d = d.replace(minute=0) + timedelta(hours=1)
+            elif d.minute not in self.minutes:
+                d += timedelta(minutes=1)
+            else:
+                return d.astimezone()
+        raise ValueError("schedule never matches")
+
+
+try:
+    CRON, SCHEDULE_ERROR = Cron(SCHEDULE), None
+except ValueError as e:
+    CRON, SCHEDULE_ERROR = None, f"Invalid SYNC_SCHEDULE {SCHEDULE!r}: {e}"
+
+
+def scheduler():
+    """Run at the times given by SYNC_SCHEDULE (cron, container TZ).
+
+    - The next due time is saved in state.json with the schedule it came from, so a restart keeps it.
+      A run that was due while the container was down runs about a minute after it starts.
+    - The very first start (no runs yet) syncs after a minute, to make the initial copy.
+    - Runs never overlap. If a run is still going at the next scheduled time (or a manual run is in
+      progress), that slot is skipped; the next run is the first scheduled time after it finishes.
     """
-    interval = timedelta(hours=INTERVAL_H)
-    time.sleep(60)  # let the container (and NAS mount) settle before a first or overdue run
+    if CRON is None:
+        print(SCHEDULE_ERROR, flush=True)
+        return
+    time.sleep(60)  # let the container (and NAS mount) settle
     while True:
         with lock:
-            saved = STATE.get("next_run")
-        due = parse_iso(saved) if saved else now()
-        due = min(due, now() + interval)  # the interval was shortened since the last run
+            saved = STATE.get("next_run") if STATE.get("schedule") == SCHEDULE else None
+            first_ever = not STATE["runs"]
+        due = now() if first_ever else (parse_iso(saved) if saved else CRON.next_after(now()))
         with lock:
-            STATE["next_run"] = iso(due)
+            STATE["next_run"], STATE["schedule"] = iso(due), SCHEDULE
             save_state()
-        time.sleep(max(0, (due - now()).total_seconds()))
+        while now() < due:  # short sleeps so clock changes and suspends don't skew the wait
+            time.sleep(min(60, max(1, (due - now()).total_seconds())))
         run_sync("scheduled")
-        nxt = due + interval
-        if nxt <= now():  # the run took longer than the interval
-            nxt = now() + interval
         with lock:
-            STATE["next_run"] = iso(nxt)
+            STATE["next_run"] = iso(CRON.next_after(now()))
             save_state()
 
 
-def every_text():
-    h = INTERVAL_H
-    if h >= 24 and h % 24 == 0:
-        d = int(h // 24)
-        return "weekly" if d == 7 else "daily" if d == 1 else f"every {d} days"
-    return f"every {h:g} h"
+def schedule_text():
+    return f"schedule “{SCHEDULE}”" if CRON else "schedule invalid"
 
 
 def manual_runner():
@@ -230,6 +309,8 @@ def overall():
         access_problem = STATE.get("access_problem")
     if not service_account_email():
         return "no_key"
+    if SCHEDULE_ERROR:
+        return "bad_schedule"
     if runs and runs[0]["status"] == "running":
         return "running"
     if access_problem:
@@ -249,6 +330,7 @@ def status_text(st):
         "no_access": ("bad", f"Can't read the Drive folder. Check it is still shared (Viewer) with {sa} "
                              "and that the service account key hasn't been deleted in Google Cloud."),
         "no_key": ("bad", f"Service account key not found at {KEY_FILE}"),
+        "bad_schedule": ("bad", f"{SCHEDULE_ERROR}. Only “Sync now” works until it is fixed."),
     }.get(st, ("bad", st))
 
 
@@ -288,7 +370,7 @@ pre{{background:#f6f6f6;padding:1em;overflow:auto;max-height:420px;font-size:.82
 @media (prefers-color-scheme:dark){{body{{background:#161616;color:#ddd}} pre{{background:#222}} button{{background:#222;color:#ddd}} th,td{{border-color:#333}} .sub{{color:#999}}}}
 </style></head><body>
 <h1>Google Drive → NAS</h1>
-<p class="sub">{html.escape(FOLDER_LABEL)} → {html.escape(DEST_LABEL)} · {every_text()} · read-only, as {html.escape(sa)}</p>
+<p class="sub">{html.escape(FOLDER_LABEL)} → {html.escape(DEST_LABEL)} · {html.escape(schedule_text())} · read-only, as {html.escape(sa)}</p>
 <div class="banner {cls}">{html.escape(text)}</div>
 <p><form method="post" action="/sync"><button>Sync now</button></form></p>
 <p class="sub">Next scheduled run: {html.escape(local(nxt))}<br>
@@ -351,7 +433,7 @@ def main():
     save_state()
     threading.Thread(target=scheduler, daemon=True).start()
     threading.Thread(target=manual_runner, daemon=True).start()
-    print(f"gdrive-sync on :8080, {every_text()}, folder {FOLDER_ID}, as {service_account_email() or '(no key)'}",
+    print(f"gdrive-sync on :8080, {schedule_text()}, folder {FOLDER_ID}, as {service_account_email() or '(no key)'}",
           flush=True)
     ThreadingHTTPServer(("0.0.0.0", 8080), Handler).serve_forever()
 

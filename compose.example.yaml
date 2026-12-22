@@ -10,7 +10,7 @@ services:
       - DRIVE_FOLDER_ID=YOUR_FOLDER_ID      # from the folder's Drive URL: .../folders/<ID>
       - DRIVE_FOLDER_LABEL=My Drive/Photos  # shown on the status page only
       - DEST_LABEL=NAS Photos/Google Drive  # shown on the status page only
-      - SYNC_INTERVAL_HOURS=6               # 24 = daily, 168 = weekly
+      - SYNC_SCHEDULE=0 3 * * *             # cron, in TZ: daily 3:00. Weekly on Sunday: 0 3 * * 0
     ports:
       - 127.0.0.1:8092:8080                 # status page; or put it behind a reverse proxy
     volumes:

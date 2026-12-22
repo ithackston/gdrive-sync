@@ -33,6 +33,8 @@ DEST_LABEL = os.environ.get("DEST_LABEL", "NAS Photos/Google Drive")
 SCHEDULE = " ".join(os.environ.get("SYNC_SCHEDULE", "0 3 * * *").split())
 RCLONE_EXTRA = os.environ.get("RCLONE_EXTRA_ARGS", "").split()
 HISTORY_KEEP = 30
+PROGRESS_KEYS = ("bytes", "totalBytes", "transfers", "totalTransfers", "checks", "totalChecks",
+                 "errors", "speed", "eta", "elapsedTime", "deletes", "renames")
 LOG_KEEP = 150
 # Errors that mean Drive access itself is broken (key revoked/deleted, folder unshared), not a one-off.
 ACCESS_ERROR_HINTS = ("invalid_grant", "couldn't fetch token", "cannot fetch token", "invalid_client",
@@ -99,12 +101,12 @@ def run_sync(trigger):
         return
     started = now()
     backup = os.path.join(REMOVED_DIR, started.astimezone().strftime("%Y-%m-%d %H%M"))
-    run = {"started": iso(started), "trigger": trigger, "status": "running"}
+    run = {"started": iso(started), "trigger": trigger, "status": "running", "log": []}
     with lock:
         STATE["runs"].insert(0, run)
         del STATE["runs"][HISTORY_KEEP:]
         save_state()
-    log_lines, stats, errors, copied_msgs = [], {}, [], 0
+    log_lines, stats, errors, copied_msgs = run["log"], {}, [], 0  # log is shown live on the page
     try:
         if not FOLDER_ID:
             raise RuntimeError("DRIVE_FOLDER_ID is not set")
@@ -114,7 +116,7 @@ def run_sync(trigger):
         cmd = ["rclone", "--config", RCLONE_CONF, "sync", "gdrive:", DATA_DIR,
                "--backup-dir", backup, "--exclude", f"/{REMOVED_NAME}/**",
                "--fast-list", "--drive-skip-shortcuts",
-               "--use-json-log", "-v", "--stats", "30s", "--stats-log-level", "INFO",
+               "--use-json-log", "-v", "--stats", "10s", "--stats-log-level", "INFO",
                "--retries", "3", "--low-level-retries", "10", *RCLONE_EXTRA]
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         for line in proc.stdout:
@@ -125,12 +127,18 @@ def run_sync(trigger):
                 entry = {"level": "info", "msg": line}
             if "stats" in entry:
                 stats = entry["stats"]
+                with lock:
+                    run["progress"] = {k: stats.get(k) for k in PROGRESS_KEYS}
+                    run["progress"]["transferring"] = [
+                        {k: t.get(k) for k in ("name", "size", "percentage", "speed")}
+                        for t in (stats.get("transferring") or [])[:8]]
                 continue
             level = entry.get("level", "info")
             obj = entry.get("object", "")
             msg = (f"{obj}: " if obj else "") + entry.get("msg", "").strip()
-            log_lines.append(f"{entry.get('time', '')[:19]} {level.upper():7} {msg}")
-            del log_lines[:-LOG_KEEP]
+            with lock:
+                log_lines.append(f"{entry.get('time', '')[:19]} {level.upper():7} {msg}")
+                del log_lines[:-LOG_KEEP]
             if entry.get("msg", "").startswith("Copied"):
                 copied_msgs += 1
             if level in ("error", "critical"):
@@ -154,9 +162,9 @@ def run_sync(trigger):
         run.update({"status": "failed", "error": str(e)[:500]})
         log_lines.append(str(e))
     finally:
-        run["finished"] = iso(now())
-        run["log"] = log_lines
         with lock:
+            run["finished"] = iso(now())
+            run.pop("progress", None)
             save_state()
         run_lock.release()
 
@@ -325,13 +333,55 @@ def status_text(st):
     return {
         "ok": ("ok", "Last sync succeeded"),
         "failed": ("bad", "Last sync failed: see the error below"),
-        "running": ("busy", "Syncing now…"),
+        "running": ("busy", "Syncing now"),
         "waiting": ("busy", "First sync starts about a minute after the container starts"),
         "no_access": ("bad", f"Can't read the Drive folder. Check it is still shared (Viewer) with {sa} "
                              "and that the service account key hasn't been deleted in Google Cloud."),
         "no_key": ("bad", f"Service account key not found at {KEY_FILE}"),
         "bad_schedule": ("bad", f"{SCHEDULE_ERROR}. Only “Sync now” works until it is fixed."),
     }.get(st, ("bad", st))
+
+
+def fmt_dur(sec):
+    if sec is None:
+        return "—"
+    sec = int(sec)
+    h, m = divmod(sec // 60, 60)
+    return f"{h} h {m} min" if h else f"{m} min" if m else f"{sec} s"
+
+
+def progress_html(run):
+    """Live detail for a running sync, from rclone's periodic stats (every 10 s)."""
+    p = run.get("progress")
+    started = parse_iso(run["started"])
+    elapsed = fmt_dur((now() - started).total_seconds())
+    if not p:
+        return (f"<div class='prog'><b>Listing the Drive folder…</b> ({elapsed} so far). rclone lists every "
+                "file first, then compares with the NAS and copies what's new or changed.</div>")
+    tb, b = p.get("totalBytes") or 0, p.get("bytes") or 0
+    tt, t = p.get("totalTransfers") or 0, p.get("transfers") or 0
+    tc, c = p.get("totalChecks") or 0, p.get("checks") or 0
+    pct = (100 * b / tb) if tb else (100 if tt == t else 0)
+    eta = p.get("eta")
+    parts = [
+        f"<b>{t:,} of {tt:,} files copied</b> · {fmt_bytes(b)} of {fmt_bytes(tb)}" if tt else
+        "<b>Nothing to copy so far</b>",
+        f"{fmt_bytes(p.get('speed') or 0)}/s" if t < tt else "",
+        f"about {fmt_dur(eta)} left" if eta and t < tt else "",
+    ]
+    lines = [" · ".join(x for x in parts if x),
+             f"Checked against the NAS: {c:,} of {tc:,} files" if tc else "",
+             f"Errors so far: {p.get('errors')}" if p.get("errors") else "",
+             f"Running for {elapsed}"]
+    cur = "".join(
+        "<li>{} <span class='sub'>{}% of {}</span></li>".format(
+            html.escape(x.get("name") or ""), x.get("percentage") or 0, fmt_bytes(x.get("size") or 0))
+        for x in p.get("transferring") or [])
+    return (f"<div class='prog'><div class='bar'><div style='width:{pct:.1f}%'></div></div>"
+            + "<br>".join(x for x in lines if x)
+            + (f"<div style='margin-top:.6em'>Copying now:</div><ul>{cur}</ul>" if cur else "")
+            + "<div class='sub' style='margin-top:.4em'>Totals grow while rclone is still finding files. "
+              "Updates every 15 s.</div></div>")
 
 
 def page():
@@ -366,12 +416,15 @@ h1{{font-size:1.4em;margin-bottom:.2em}} .sub{{color:#666;margin-top:0}}
 td.ok{{color:#14642a}} td.bad{{color:#8a1c1c}} td.busy{{color:#1c3f8a}}
 form{{display:inline}} button{{font:inherit;padding:.45em 1em;border-radius:6px;border:1px solid #888;background:#fff;cursor:pointer;color:#222}}
 table{{border-collapse:collapse;width:100%;margin-top:1em;font-size:.92em}} th,td{{text-align:left;padding:.35em .5em;border-bottom:1px solid #eee;vertical-align:top}}
+.prog{{margin:-.4em 0 1em;padding:.8em 1em;border:1px solid #cfdcf5;border-radius:8px}} .prog ul{{margin:.2em 0;padding-left:1.2em}}
+.bar{{height:8px;background:#e6e6e6;border-radius:4px;margin-bottom:.6em;overflow:hidden}} .bar div{{height:100%;background:#3b6fd6}}
 pre{{background:#f6f6f6;padding:1em;overflow:auto;max-height:420px;font-size:.82em}}
 @media (prefers-color-scheme:dark){{body{{background:#161616;color:#ddd}} pre{{background:#222}} button{{background:#222;color:#ddd}} th,td{{border-color:#333}} .sub{{color:#999}}}}
 </style></head><body>
 <h1>Google Drive → NAS</h1>
 <p class="sub">{html.escape(FOLDER_LABEL)} → {html.escape(DEST_LABEL)} · {html.escape(schedule_text())} · read-only, as {html.escape(sa)}</p>
 <div class="banner {cls}">{html.escape(text)}</div>
+{progress_html(runs[0]) if st == "running" and runs else ""}
 <p><form method="post" action="/sync"><button>Sync now</button></form></p>
 <p class="sub">Next scheduled run: {html.escape(local(nxt))}<br>
 Files removed or changed on Drive are kept on the NAS in “{REMOVED_NAME}/&lt;run time&gt;”.</p>

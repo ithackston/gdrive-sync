@@ -14,6 +14,8 @@ Keeps a local copy (for example on a NAS) of **one Google Drive folder**, with a
   start an extra sync, and a run missed while the container was down happens a minute after it starts.
   The very first start syncs after a minute to make the initial copy. Runs never overlap: if one is
   still going at the next scheduled time, that slot is skipped.
+- While a sync runs, the page shows live progress from rclone: files and data copied out of the
+  total, speed, time left, files being copied right now, and the log as it happens.
 - The status page shows whether the last sync worked, the last 30 runs (files copied, size, files moved
   aside, errors) and the latest run's log.
 - `GET /healthz` returns 200 when healthy and 503 when the last sync failed or Drive access is lost,

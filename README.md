@@ -9,7 +9,9 @@ Keeps a local copy (for example on a NAS) of **one Google Drive folder**, with a
 - The local folder mirrors the Drive folder. Files deleted or replaced on Drive are **moved** to
   `_Removed from Drive/<run time>/` inside the local folder, never deleted. That folder is excluded
   from the sync.
-- Runs every `SYNC_INTERVAL_HOURS` (default 6), plus a **Sync now** button.
+- Runs every `SYNC_INTERVAL_HOURS` (default 6; `168` = weekly), plus a **Sync now** button. The
+  next due time is saved, so restarting the container doesn't start an extra sync. Runs never overlap:
+  if one takes longer than the interval, the next starts one full interval after it finishes.
 - The status page shows whether the last sync worked, the last 30 runs (files copied, size, files moved
   aside, errors) and the latest run's log.
 - `GET /healthz` returns 200 when healthy and 503 when the last sync failed or Drive access is lost,
@@ -50,7 +52,7 @@ The first sync starts about a minute after the container starts.
 | Variable | Default | |
 |---|---|---|
 | `DRIVE_FOLDER_ID` | (required) | Drive folder to copy |
-| `SYNC_INTERVAL_HOURS` | `6` | Time between scheduled runs |
+| `SYNC_INTERVAL_HOURS` | `6` | Time between scheduled runs, in hours (`24` daily, `168` weekly) |
 | `SERVICE_ACCOUNT_FILE` | `/config/service-account.json` | Key file |
 | `DRIVE_FOLDER_LABEL` | `My Drive/Photos` | Display only |
 | `DEST_LABEL` | `NAS Photos/Google Drive` | Display only |

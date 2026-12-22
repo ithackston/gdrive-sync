@@ -160,15 +160,44 @@ def run_sync(trigger):
         run_lock.release()
 
 
+def parse_iso(ts):
+    return datetime.strptime(ts, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+
+
 def scheduler():
-    time.sleep(60)  # let the container (and NAS mount) settle before the first run
+    """Run every INTERVAL_H hours, measured from the previous scheduled start.
+
+    The next due time is saved in state.json, so restarting the container keeps the cadence instead of
+    syncing again on every restart. Runs never overlap: if a run is still going when the next one is due
+    (or a manual run is in progress), that scheduled run is skipped, and the following one is due a full
+    interval after the run that overran.
+    """
+    interval = timedelta(hours=INTERVAL_H)
+    time.sleep(60)  # let the container (and NAS mount) settle before a first or overdue run
     while True:
-        nxt = now() + timedelta(hours=INTERVAL_H)
+        with lock:
+            saved = STATE.get("next_run")
+        due = parse_iso(saved) if saved else now()
+        due = min(due, now() + interval)  # the interval was shortened since the last run
+        with lock:
+            STATE["next_run"] = iso(due)
+            save_state()
+        time.sleep(max(0, (due - now()).total_seconds()))
+        run_sync("scheduled")
+        nxt = due + interval
+        if nxt <= now():  # the run took longer than the interval
+            nxt = now() + interval
         with lock:
             STATE["next_run"] = iso(nxt)
             save_state()
-        run_sync("scheduled")
-        time.sleep(max(0, (nxt - now()).total_seconds()))
+
+
+def every_text():
+    h = INTERVAL_H
+    if h >= 24 and h % 24 == 0:
+        d = int(h // 24)
+        return "weekly" if d == 7 else "daily" if d == 1 else f"every {d} days"
+    return f"every {h:g} h"
 
 
 def manual_runner():
@@ -191,7 +220,7 @@ def fmt_bytes(n):
 def local(ts):
     if not ts:
         return "—"
-    dt = datetime.strptime(ts, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).astimezone()
+    dt = parse_iso(ts).astimezone()
     return dt.strftime("%a %b %-d, %-I:%M %p")
 
 
@@ -259,7 +288,7 @@ pre{{background:#f6f6f6;padding:1em;overflow:auto;max-height:420px;font-size:.82
 @media (prefers-color-scheme:dark){{body{{background:#161616;color:#ddd}} pre{{background:#222}} button{{background:#222;color:#ddd}} th,td{{border-color:#333}} .sub{{color:#999}}}}
 </style></head><body>
 <h1>Google Drive → NAS</h1>
-<p class="sub">{html.escape(FOLDER_LABEL)} → {html.escape(DEST_LABEL)} · every {INTERVAL_H:g} h · read-only, as {html.escape(sa)}</p>
+<p class="sub">{html.escape(FOLDER_LABEL)} → {html.escape(DEST_LABEL)} · {every_text()} · read-only, as {html.escape(sa)}</p>
 <div class="banner {cls}">{html.escape(text)}</div>
 <p><form method="post" action="/sync"><button>Sync now</button></form></p>
 <p class="sub">Next scheduled run: {html.escape(local(nxt))}<br>
@@ -322,7 +351,7 @@ def main():
     save_state()
     threading.Thread(target=scheduler, daemon=True).start()
     threading.Thread(target=manual_runner, daemon=True).start()
-    print(f"gdrive-sync on :8080, every {INTERVAL_H:g} h, folder {FOLDER_ID}, as {service_account_email() or '(no key)'}",
+    print(f"gdrive-sync on :8080, {every_text()}, folder {FOLDER_ID}, as {service_account_email() or '(no key)'}",
           flush=True)
     ThreadingHTTPServer(("0.0.0.0", 8080), Handler).serve_forever()
 

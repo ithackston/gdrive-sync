@@ -4,6 +4,8 @@ services:
     build: https://github.com/ithackston/gdrive-sync.git   # or a local checkout: ./gdrive-sync
     image: gdrive-sync:local
     container_name: gdrive-sync
+    init: true                              # tini as PID 1: reaps rclone, forwards docker stop
+    stop_grace_period: 30s                  # time for rclone to finish the file it is writing
     user: "1001:1001"                       # must be able to write the destination folder
     environment:
       - TZ=America/Los_Angeles

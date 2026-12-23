@@ -11,6 +11,7 @@ Standard library only. Config comes from environment variables (see compose.yaml
 import html
 import json
 import os
+import signal
 import subprocess
 import threading
 import time
@@ -44,6 +45,7 @@ ACCESS_ERROR_HINTS = ("invalid_grant", "couldn't fetch token", "cannot fetch tok
 lock = threading.Lock()          # guards STATE
 run_lock = threading.Lock()      # only one rclone run at a time
 manual_event = threading.Event()
+current_proc = None              # the running rclone, so a container stop can end it cleanly
 
 
 # ---------- state ----------
@@ -118,7 +120,8 @@ def run_sync(trigger):
                "--fast-list", "--drive-skip-shortcuts",
                "--use-json-log", "-v", "--stats", "10s", "--stats-log-level", "INFO",
                "--retries", "3", "--low-level-retries", "10", *RCLONE_EXTRA]
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        global current_proc
+        proc = current_proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         for line in proc.stdout:
             line = line.rstrip("\n")
             try:
@@ -478,7 +481,28 @@ class Handler(BaseHTTPRequestHandler):
         self.send(303, "", headers={"Location": "/"})
 
 
+def on_stop(signum, _frame):
+    """docker stop sends SIGTERM to PID 1 (this process). Pass it to rclone so it finishes the file
+    it is writing and exits, record the run as interrupted, then exit."""
+    proc = current_proc
+    if proc and proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=20)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+    with lock:
+        for r in STATE["runs"]:
+            if r.get("status") == "running":
+                r.update({"status": "failed", "error": "Interrupted (container stopped)", "finished": iso(now())})
+                r.pop("progress", None)
+        save_state()
+    os._exit(0)
+
+
 def main():
+    signal.signal(signal.SIGTERM, on_stop)
+    signal.signal(signal.SIGINT, on_stop)
     os.makedirs(CONFIG_DIR, exist_ok=True)
     for r in STATE["runs"]:
         if r.get("status") == "running":
